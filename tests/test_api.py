@@ -45,8 +45,15 @@ def upload(
 
 def anchors(html: str) -> list[tuple[str, str | None]]:
     return re.findall(
-        r'<a href="([^"]+)"(?: data-yanked="([^"]*)")?>([^<]+)</a>', html
+        r'<a href="([^"]+)"((?: data-(?:yanked|core-metadata|dist-info-metadata)="[^"]*")*)>'
+        r"([^<]+)</a>",
+        html,
     )
+
+
+def anchor_yanked(attrs: str) -> str | None:
+    match = re.search(r'data-yanked="([^"]*)"', attrs)
+    return match.group(1) if match else None
 
 
 @pytest.fixture()
@@ -129,9 +136,9 @@ def test_yank_hides_from_selection_but_exact_pin_works(client):
     html = client.get("/simple/demo-pkg/").text
     lines = anchors(html)
     assert len(lines) == 2
-    yanked = [x for x in lines if x[1]]
+    yanked = [x for x in lines if anchor_yanked(x[1])]
     assert len(yanked) == 1
-    assert yanked[0][1] == "bad build"
+    assert anchor_yanked(yanked[0][1]) == "bad build"
     assert "demo_pkg-2.0.0-py3-none-any.whl" in yanked[0][2]
 
     # The file itself is still downloadable, with the same checksum.
@@ -247,3 +254,213 @@ def test_download_after_yank_still_served(client):
     assert res.status_code == 200
     assert res.content == V2.read_bytes()
     assert res.headers["etag"] == f'"sha256={sha256(V2.read_bytes())}"'
+
+
+# ---------------------------------------------------------------------------
+# PEP 658 / PEP 714: core metadata on the Simple API
+# ---------------------------------------------------------------------------
+
+
+def wheel_metadata_bytes(path: Path) -> bytes:
+    with zipfile.ZipFile(path) as zf:
+        names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+    assert len(names) == 1
+    return zipfile.ZipFile(path).read(names[0])
+
+
+def simple_json(client, project: str = "demo-pkg"):
+    return client.get(
+        f"/simple/{project}/", headers={"Accept": "application/vnd.pypi.simple.v1+json"}
+    ).json()
+
+
+def test_upload_declares_and_serves_raw_metadata(client):
+    assert upload(client, V1).status_code == 201
+    raw = wheel_metadata_bytes(V1)
+    expected = sha256(raw)
+
+    item = simple_json(client)["files"][0]
+    assert item["core-metadata"] == {"sha256": expected}
+    assert "dist-info-metadata" not in item  # legacy JSON key is not emitted
+    assert item["hashes"]["sha256"] == sha256(V1.read_bytes())
+
+    # The sidecar URL is the wheel URL plus ".metadata", byte-for-byte METADATA.
+    url = item["url"] + ".metadata"
+    res = client.get(url)
+    assert res.status_code == 200
+    assert res.content == raw
+    assert res.headers["x-checksum-sha256"] == expected
+
+    html = client.get("/simple/demo-pkg/").text
+    m = re.search(r'<a href="([^"]+)"(.*?)>', html)
+    assert "data-core-metadata" in m.group(2)
+    assert f'data-core-metadata="sha256={expected}"' in m.group(2)
+    # PEP 714 allows the legacy alias; when emitted it must match.
+    assert f'data-dist-info-metadata="sha256={expected}"' in m.group(2)
+
+
+def test_metadata_sha256_matches_bytes_and_wheel_untouched(client):
+    assert upload(client, V1).status_code == 201
+    item = simple_json(client)["files"][0]
+    raw = client.get(item["url"] + ".metadata").content
+    assert sha256(raw) == item["core-metadata"]["sha256"]
+    # Downloading metadata must not alter the wheel or its checksum.
+    wheel = client.get(item["url"])
+    assert wheel.content == V1.read_bytes()
+
+
+def test_metadata_survives_restart_without_opening_wheel(tmp_path, monkeypatch):
+    first = TestClient(create_app(data_dir=tmp_path))
+    assert upload(first, V1).status_code == 201
+    declared = simple_json(first)["files"][0]["core-metadata"]
+    path = first.app.state.store.metadata_path("demo-pkg", V1.name)
+    assert path.is_file()
+
+    # Prove the read path does not touch the archive: make the blob unreadable
+    # to zipfile during the second process's lifetime.
+    import zipfile as _zipfile
+
+    expected = wheel_metadata_bytes(V1)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("metadata query must not open the wheel")
+
+    second = TestClient(create_app(data_dir=tmp_path))
+    monkeypatch.setattr(_zipfile, "ZipFile", boom)
+    item = simple_json(second)["files"][0]
+    assert item["core-metadata"] == declared
+    res = second.get("/packages/demo-pkg/" + V1.name + ".metadata")
+    assert res.status_code == 200
+    assert res.content == expected
+    monkeypatch.undo()
+
+
+def test_extraction_failure_omits_declaration_but_wheel_still_served(tmp_path, monkeypatch):
+    client = TestClient(create_app(data_dir=tmp_path))
+    store = client.app.state.store
+    indexer = client.app.state.metadata_indexer
+
+    def boom(*args, **kwargs):
+        raise OSError("simulated read failure")
+
+    monkeypatch.setattr("app.store.PackageStore.write_metadata_bytes", boom)
+    assert upload(client, V1).status_code == 201
+
+    html = client.get("/simple/demo-pkg/").text
+    assert "data-core-metadata" not in html
+    assert "demo_pkg-1.0.0-py3-none-any.whl" in html
+    item = simple_json(client)["files"][0]
+    assert "core-metadata" not in item
+    assert client.get("/packages/demo-pkg/" + V1.name + ".metadata").status_code == 404
+
+    # The distribution itself is still downloadable and intact.
+    res = client.get("/packages/demo-pkg/" + V1.name)
+    assert res.status_code == 200
+    assert res.content == V1.read_bytes()
+
+    # Once the fault clears, the sweep (also the reindex API) fills it in.
+    monkeypatch.undo()
+    summary = indexer.sweep()
+    assert summary["extracted"] == 1
+    assert simple_json(client)["files"][0]["core-metadata"]["sha256"] == sha256(
+        wheel_metadata_bytes(V1)
+    )
+    res = client.get("/packages/demo-pkg/" + V1.name + ".metadata")
+    assert res.status_code == 200
+    assert res.content == wheel_metadata_bytes(V1)
+
+
+def test_legacy_volume_without_metadata_is_backfilled(tmp_path):
+    """Simulate a data volume written before PEP 658 support: no sidecars."""
+    import json
+
+    client = TestClient(create_app(data_dir=tmp_path))
+    assert upload(client, V1).status_code == 201
+    state = json.loads((tmp_path / "state.json").read_text())
+    files = state["projects"]["demo-pkg"]["versions"]["1.0.0"]["files"]
+    for entry in files.values():
+        entry.pop("metadata", None)
+    (tmp_path / "state.json").write_text(json.dumps(state))
+    for sidecar in (tmp_path / "metadata").rglob("*.metadata"):
+        sidecar.unlink()
+
+    second = TestClient(create_app(data_dir=tmp_path))
+    assert "core-metadata" not in simple_json(second)["files"][0]
+    # Old volume still serves the wheel.
+    assert second.get("/packages/demo-pkg/" + V1.name).status_code == 200
+
+    second.app.state.metadata_indexer.sweep()
+    item = simple_json(second)["files"][0]
+    assert item["core-metadata"]["sha256"] == sha256(wheel_metadata_bytes(V1))
+    assert second.get(item["url"] + ".metadata").status_code == 200
+    # No re-upload was needed; the wheel bytes are unchanged.
+    assert second.get(item["url"]).content == V1.read_bytes()
+
+
+def test_metadata_reindex_endpoint_requires_token_when_configured(tmp_path):
+    client = TestClient(create_app(data_dir=tmp_path, token="s3cret"))
+    data = V1.read_bytes()
+    assert client.post(
+        "/api/upload",
+        headers={"X-API-Token": "s3cret"},
+        data={"project": "demo-pkg", "version": "1.0.0", "sha256": sha256(data)},
+        files={"file": (V1.name, data, "application/octet-stream")},
+    ).status_code == 201
+    assert client.post("/api/metadata/reindex").status_code == 403
+    res = client.post("/api/metadata/reindex", headers={"X-API-Token": "s3cret"})
+    assert res.status_code == 200
+    assert res.json()["extracted"] == 0  # upload already extracted it
+
+
+def test_metadata_404_for_unknown_file(client):
+    assert client.get("/packages/demo-pkg/nope.whl.metadata").status_code == 404
+    assert client.get("/packages/nope-pkg/" + V1.name + ".metadata").status_code == 404
+
+
+def test_metadata_served_for_every_version_not_just_first(client):
+    """Regression: multiple versions share a project; lookup must scan all of them."""
+    assert upload(client, V1).status_code == 201
+    assert upload(client, V2).status_code == 201
+    for wheel in (V1, V2):
+        res = client.get("/packages/demo-pkg/" + wheel.name + ".metadata")
+        assert res.status_code == 200, wheel.name
+        assert res.content == wheel_metadata_bytes(wheel)
+    for item in simple_json(client)["files"]:
+        name = item["filename"]
+        wheel = V1 if "1.0.0" in name else V2
+        assert item["core-metadata"]["sha256"] == sha256(wheel_metadata_bytes(wheel))
+
+
+def test_missing_sidecar_file_is_withdrawn_then_rebuilt(tmp_path):
+    client = TestClient(create_app(data_dir=tmp_path))
+    assert upload(client, V1).status_code == 201
+    sidecar = client.app.state.store.metadata_path("demo-pkg", V1.name)
+    sidecar.unlink()
+
+    # Index must not advertise a link that 404s, and the .metadata URL 404s.
+    assert "core-metadata" not in simple_json(client)["files"][0]
+    assert client.get("/packages/demo-pkg/" + V1.name + ".metadata").status_code == 404
+
+    client.app.state.metadata_indexer.sweep()
+    assert simple_json(client)["files"][0]["core-metadata"]["sha256"] == sha256(
+        wheel_metadata_bytes(V1)
+    )
+
+
+def test_identical_reupload_heals_missing_metadata(tmp_path, monkeypatch):
+    client = TestClient(create_app(data_dir=tmp_path))
+    monkeypatch.setattr(
+        "app.store.PackageStore.write_metadata_bytes",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("fault")),
+    )
+    assert upload(client, V1).status_code == 201
+    assert "core-metadata" not in simple_json(client)["files"][0]
+
+    monkeypatch.undo()
+    again = upload(client, V1)  # byte-identical, same filename
+    assert again.status_code == 200
+    assert again.json()["created"] is False
+    assert again.json()["metadata_sha256"] == sha256(wheel_metadata_bytes(V1))
+    assert simple_json(client)["files"][0]["core-metadata"]["sha256"] == sha256(
+        wheel_metadata_bytes(V1)
+    )

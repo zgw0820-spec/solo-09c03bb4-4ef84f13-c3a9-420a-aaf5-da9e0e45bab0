@@ -76,6 +76,50 @@ post_wheel 2.0.0 "$(sha "$V2")" "$V2"
 say "simple index (HTML)"
 curl -fsS "$BASE/simple/demo-pkg/"
 
+# ---------------------------------------------------------------------------
+# PEP 658 / PEP 714: metadata declared in the index and served as raw bytes.
+# ---------------------------------------------------------------------------
+say "index declares core metadata and .metadata serves the wheel's METADATA"
+check_metadata() {  # check_metadata <version> <wheel>
+  local ver="$1" wheel="$2" name url expected
+  name="$(basename "$wheel")"
+  url="$BASE/packages/demo-pkg/$name"
+  expected="$(unzip -p "$wheel" '*.dist-info/METADATA' | sha256sum | cut -d' ' -f1)"
+  curl -fsS -H 'Accept: application/vnd.pypi.simple.v1+json' "$BASE/simple/demo-pkg/" \
+    -o "$WORK/index.json"
+  "$PY" - "$WORK/index.json" "$ver" "$expected" <<'PY'
+import json, sys
+index, version, expected = sys.argv[1], sys.argv[2], sys.argv[3]
+body = json.load(open(index))
+item = next(f for f in body["files"] if f"demo_pkg-{version}-" in f["filename"])
+assert item["core-metadata"] == {"sha256": expected}, item
+assert "dist-info-metadata" not in item  # legacy JSON key must not be emitted
+print(f"{item['filename']}: core-metadata sha256={expected}")
+PY
+  curl -fsS -o "$WORK/from-index.metadata" "$url.metadata"
+  cmp "$WORK/from-index.metadata" <(unzip -p "$wheel" '*.dist-info/METADATA') \
+    && echo ".metadata bytes are identical to the wheel's METADATA"
+  [[ "$(sha "$WORK/from-index.metadata")" == "$expected" ]] \
+    || { echo "FAIL: metadata digest mismatch"; exit 1; }
+  curl -fsS "$BASE/simple/demo-pkg/" | grep -q "data-core-metadata=\"sha256=$expected\"" \
+    || { echo "FAIL: HTML missing data-core-metadata"; exit 1; }
+}
+check_metadata 1.0.0 "$V1"
+check_metadata 2.0.0 "$V2"
+
+say "pip resolves from metadata only (dry-run, no wheel download)"
+rm -rf "$WORK/targets/meta"
+"$PY" -m pip install -q --dry-run --report "$WORK/report.json" \
+  --disable-pip-version-check --no-cache-dir \
+  --index-url "$BASE/simple/" --target "$WORK/targets/meta" demo-pkg
+"$PY" - "$WORK/report.json" <<'PY'
+import json, sys
+item = json.load(open(sys.argv[1]))["install"][0]
+assert item["metadata"]["name"] == "demo-pkg", item
+assert item["metadata"]["version"] == "2.0.0", item
+print("dry-run resolved from .metadata:", item["metadata"]["summary"])
+PY
+
 say "pip install demo-pkg -> must select 2.0.0"
 pip_install "$WORK/targets/a" demo-pkg
 v="$(installed_version "$WORK/targets/a")"
@@ -185,5 +229,80 @@ pip_install "$WORK/targets/e" 'demo-pkg==1.0.0'
 v="$(installed_version "$WORK/targets/e")"
 echo "installed: $v"
 [[ "$v" == "1.0.0" ]] || { echo "FAIL: expected 1.0.0"; exit 1; }
+
+# ---------------------------------------------------------------------------
+# Old data volume: wheels published before PEP 658 have no metadata on disk.
+# Simulate it by uploading, then stripping metadata from state.json + sidecars.
+# ---------------------------------------------------------------------------
+say "old volume: wheels already published, no metadata sidecars"
+stop_server
+rm -rf "$DATA_DIR"
+start_server
+post_wheel 1.0.0 "$(sha "$V1")" "$V1"
+stop_server
+"$PY" - "$DATA_DIR" <<'PY'
+import json, pathlib, sys
+data = pathlib.Path(sys.argv[1])
+state = json.loads((data / "state.json").read_text())
+for project in state["projects"].values():
+    for version in project["versions"].values():
+        for entry in version["files"].values():
+            entry.pop("metadata", None)
+(data / "state.json").write_text(json.dumps(state))
+for sidecar in (data / "metadata").rglob("*.metadata"):
+    sidecar.unlink()
+print("stripped metadata declarations and sidecars (no re-upload)")
+PY
+start_server
+curl -fsS -H 'Accept: application/vnd.pypi.simple.v1+json' "$BASE/simple/demo-pkg/" \
+  > "$WORK/legacy-after.json"
+"$PY" - "$WORK/legacy-after.json" <<'PY'
+import json, sys
+item = json.load(open(sys.argv[1]))["files"][0]
+assert item["core-metadata"]["sha256"], item
+print("after restart: startup sweep restored the declaration without re-upload")
+PY
+curl -fsS -o "$WORK/legacy.whl" "$BASE/packages/demo-pkg/demo_pkg-1.0.0-py3-none-any.whl"
+cmp "$WORK/legacy.whl" "$V1" && echo "legacy wheel still downloads byte-identically"
+check_metadata 1.0.0 "$V1"
+curl -fsS -X POST "$BASE/api/metadata/reindex" | "$PY" -m json.tool
+echo "explicit reindex is a no-op: everything already has metadata"
+
+# ---------------------------------------------------------------------------
+# Extraction failure and recovery, using the PYPILAB_METADATA_EXTRACTION_FAULT
+# switch: with it set, sidecar writes fail.  The wheel must still upload and
+# download, the index must omit the declaration; after restarting without the
+# fault the startup sweep heals it with no re-upload.
+# ---------------------------------------------------------------------------
+say "extraction failure: wheel published and downloadable, metadata undeclared"
+stop_server
+rm -rf "$DATA_DIR"
+export PYPILAB_METADATA_EXTRACTION_FAULT=1
+start_server
+unset PYPILAB_METADATA_EXTRACTION_FAULT
+post_wheel 1.0.0 "$(sha "$V1")" "$V1"
+curl -fsS -H 'Accept: application/vnd.pypi.simple.v1+json' "$BASE/simple/demo-pkg/" \
+  > "$WORK/fault-index.json"
+"$PY" - "$WORK/fault-index.json" <<'PY'
+import json, sys
+item = json.load(open(sys.argv[1]))["files"][0]
+assert "core-metadata" not in item, item
+print("index omits core-metadata while extraction fails")
+PY
+curl -fsS "$BASE/simple/demo-pkg/" | grep -q data-core-metadata \
+  && { echo "FAIL: HTML must not advertise metadata"; exit 1; } \
+  || echo "HTML omits data-core-metadata"
+curl -fsS -o "$WORK/fault.whl" "$BASE/packages/demo-pkg/demo_pkg-1.0.0-py3-none-any.whl"
+cmp "$WORK/fault.whl" "$V1" && echo "wheel downloadable and byte-identical during the fault"
+code="$(curl -s -o /dev/null -w '%{http_code}' \
+  "$BASE/packages/demo-pkg/demo_pkg-1.0.0-py3-none-any.whl.metadata")"
+[[ "$code" == "404" ]] || { echo "FAIL: undeclared metadata gave $code"; exit 1; }
+echo ".metadata returns 404 while undeclared"
+
+say "recovery: restart without the fault, startup sweep restores the declaration"
+stop_server
+start_server
+check_metadata 1.0.0 "$V1"
+echo "recovered without re-uploading the wheel"
 
 say "e2e complete"

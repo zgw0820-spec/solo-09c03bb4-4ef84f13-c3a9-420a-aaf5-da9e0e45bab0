@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
 import html
+import logging
 import os
 import re
 import zipfile
@@ -16,18 +19,23 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
 from starlette.responses import FileResponse
 
+from .metadata_index import MetadataIndexer, MetadataExtractionError, extract_metadata_bytes
 from .store import PackageStore, StoreError, version_key
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_DATA_DIR = "/data"
 DEFAULT_MAX_UPLOAD_BYTES = 512 * 1024 * 1024
 SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 PROJECT_NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+METADATA_REINDEX_SECONDS = 300
 
 
 def create_app(
     data_dir: Optional[str | Path] = None,
     token: Optional[str] = None,
     max_upload_bytes: Optional[int] = None,
+    metadata_extraction_fault: Optional[bool] = None,
 ) -> FastAPI:
     """Build the ASGI app. Environment variables are only defaults."""
     data_dir = str(data_dir or os.environ.get("PYPILAB_DATA_DIR", DEFAULT_DATA_DIR))
@@ -36,14 +44,51 @@ def create_app(
         max_upload_bytes = int(
             os.environ.get("PYPILAB_MAX_UPLOAD_BYTES", str(DEFAULT_MAX_UPLOAD_BYTES))
         )
+    if metadata_extraction_fault is None:
+        metadata_extraction_fault = os.environ.get(
+            "PYPILAB_METADATA_EXTRACTION_FAULT", ""
+        ).lower() in {"1", "true", "yes", "on"}
+
+    store = PackageStore(data_dir)
+    metadata_indexer = MetadataIndexer(store, extraction_fault=metadata_extraction_fault)
+
+    # Startup + periodic backfill for wheels that predate PEP 658 or whose
+    # extraction previously failed.  TestClient only runs the lifespan when used
+    # as a context manager; the same sweep is also exposed as
+    # POST /api/metadata/reindex and as metadata_indexer on app.state.
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        async def run_sweep() -> None:
+            try:
+                await asyncio.to_thread(metadata_indexer.sweep)
+            except Exception:
+                logger.exception("PEP 658 metadata sweep failed")
+
+        await run_sweep()
+
+        async def periodic() -> None:
+            while True:
+                await asyncio.sleep(METADATA_REINDEX_SECONDS)
+                await run_sweep()
+
+        task = asyncio.create_task(periodic())
+        try:
+            yield
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     app = FastAPI(
         title="Intranet Simple index",
         description="Private wheel index compatible with pip's Simple API (PEP 503 / PEP 592 / PEP 691).",
         version="1.0.0",
+        lifespan=lifespan,
     )
-    store = PackageStore(data_dir)
     app.state.store = store
+    app.state.metadata_indexer = metadata_indexer
     app.state.token = token
     app.state.max_upload_bytes = max_upload_bytes
 
@@ -67,8 +112,8 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"invalid project name: {name!r}")
         return canonicalize_name(name)
 
-    def _wheel_metadata(path: Path) -> tuple[str, str]:
-        """Return (normalized name, version) from the wheel's core METADATA."""
+    def _wheel_metadata(path: Path) -> tuple[str, str, bytes]:
+        """Return (normalized name, version, raw METADATA bytes) from the wheel."""
         try:
             with zipfile.ZipFile(path) as zf:
                 bad = zf.testzip()
@@ -88,7 +133,7 @@ def create_app(
         version = msg.get("Version")
         if not name or not version:
             raise HTTPException(status_code=400, detail="wheel METADATA lacks Name/Version")
-        return canonicalize_name(name), version
+        return canonicalize_name(name), version, raw
 
     def _want_json(request: Request) -> bool:
         accept = request.headers.get("accept", "")
@@ -99,6 +144,20 @@ def create_app(
     def _file_url(request: Request, normalized: str, filename: str, sha256: str) -> str:
         url = str(request.url_for("download", name=normalized, filename=filename))
         return f"{url}#sha256={sha256}"
+
+    def _declared_metadata(normalized: str, entry) -> Optional[dict]:
+        """Return the metadata record for the index only if it is fetchable now.
+
+        The declaration is what makes pip GET ``<url>.metadata``; advertising it
+        when the sidecar is missing would turn a "no metadata" client into a
+        hard 404, so this checks the file, not just state.json.
+        """
+        if entry.metadata is None:
+            return None
+        path = store.metadata_path(normalized, entry.filename)
+        if not path.is_file():
+            return None
+        return entry.metadata
 
     def _render_project_html(
         request: Request, normalized: str, display_name: str, versions
@@ -111,8 +170,19 @@ def create_app(
                 if v.yanked:
                     reason = v.reason or ""
                     yanked_attr = f' data-yanked="{html.escape(reason, quote=True)}"'
+                meta = _declared_metadata(normalized, f)
+                metadata_attr = ""
+                if meta is not None:
+                    # PEP 714: data-core-metadata is the canonical attribute.
+                    metadata_attr = (
+                        f' data-core-metadata="sha256={meta["sha256"]}"'
+                        f' data-dist-info-metadata="sha256={meta["sha256"]}"'
+                    )
                 url = html.escape(_file_url(request, normalized, f.filename, f.sha256), quote=True)
-                rows.append(f'    <a href="{url}"{yanked_attr}>{html.escape(f.filename)}</a><br>')
+                rows.append(
+                    f'    <a href="{url}"{yanked_attr}{metadata_attr}>'
+                    f"{html.escape(f.filename)}</a><br>"
+                )
         body = "\n".join(rows)
         return (
             "<!DOCTYPE html>\n"
@@ -142,6 +212,11 @@ def create_app(
                 }
                 if v.yanked:
                     item["yanked"] = v.reason or True
+                meta = _declared_metadata(normalized, f)
+                if meta is not None:
+                    # PEP 714 JSON key.  Deliberately no legacy
+                    # "dist-info-metadata" key: pip < 22.3 chokes on it in JSON.
+                    item["core-metadata"] = {"sha256": meta["sha256"]}
                 files.append(item)
         versions_sorted = sorted(versions, key=lambda v: version_key(v.version), reverse=True)
         return {
@@ -204,6 +279,30 @@ def create_app(
                 media_type="application/vnd.pypi.simple.v1+json",
             )
         return HTMLResponse(_render_project_html(request, normalized, display_name, versions))
+
+    # Registered before /packages/{name}/{filename}: the generic route would
+    # otherwise swallow "*.whl.metadata" as the filename.
+    @app.get("/packages/{name}/{filename}.metadata", name="download_metadata")
+    def download_metadata(name: str, filename: str) -> Response:
+        """PEP 658 sidecar at ``<distribution url>.metadata``.
+
+        Serves the raw bytes taken from the wheel's METADATA file; extraction
+        happens on upload or in the background sweep, never per request.
+        """
+        normalized = _normalize(name)
+        found = store.find_metadata(normalized, filename)
+        if found is None:
+            raise HTTPException(status_code=404, detail="metadata not found")
+        entry, path = found
+        assert entry.metadata is not None
+        headers = {
+            "ETag": f'"sha256={entry.metadata["sha256"]}"',
+            "X-Checksum-Sha256": entry.metadata["sha256"],
+            "Cache-Control": "public, max-age=31536000, immutable",
+        }
+        return FileResponse(
+            path, media_type="application/octet-stream", headers=headers
+        )
 
     @app.get("/packages/{name}/{filename}", name="download")
     def download(name: str, filename: str) -> Response:
@@ -280,7 +379,7 @@ def create_app(
                     status_code=400,
                     detail=f"sha256 mismatch: declared {expected}, computed {actual}",
                 )
-            meta_name, meta_version = _wheel_metadata(staged)
+            meta_name, meta_version, meta_raw = _wheel_metadata(staged)
             if meta_name != normalized or meta_version != version:
                 raise HTTPException(
                     status_code=400,
@@ -299,6 +398,13 @@ def create_app(
                 size=size,
                 staged_path=staged,
                 uploaded_at=_utcnow(),
+                # An injected fault behaves exactly like an unwritable sidecar
+                # dir: publish the wheel, omit the declaration, retry later.
+                metadata=(
+                    None
+                    if metadata_indexer.extraction_fault
+                    else (meta_raw, hashlib.sha256(meta_raw).hexdigest())
+                ),
             )
         finally:
             staged.unlink(missing_ok=True)
@@ -312,8 +418,23 @@ def create_app(
             "created": result.created,
             "version_yanked": result.version_yanked,
             "url": f"/packages/{normalized}/{filename}",
+            "metadata_url": f"/packages/{normalized}/{filename}.metadata",
+            "metadata_sha256": (
+                result.version.files[filename].metadata_sha256
+                if filename in result.version.files
+                else None
+            ),
         }
         return JSONResponse(payload, status_code=201 if result.created else 200)
+
+    @app.post(
+        "/api/metadata/reindex",
+        name="metadata_reindex",
+        dependencies=[Depends(require_write_token)],
+    )
+    def metadata_reindex() -> JSONResponse:
+        """Retry sidecar extraction for every file still lacking metadata."""
+        return JSONResponse(metadata_indexer.sweep())
 
     @app.post(
         "/api/projects/{name}/{version}/yank",

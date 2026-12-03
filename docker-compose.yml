@@ -11,6 +11,9 @@ services:
       # Optional shared secret for /api/* writes. Leave empty to disable auth.
       PYPILAB_TOKEN: "${PYPILAB_TOKEN:-}"
       PYPILAB_MAX_UPLOAD_BYTES: "${PYPILAB_MAX_UPLOAD_BYTES:-536870912}"
+      # Ops/test hook: "1" makes sidecar extraction fail on purpose (wheels are
+      # still published; metadata declarations are omitted until the fault clears).
+      PYPILAB_METADATA_EXTRACTION_FAULT: "${PYPILAB_METADATA_EXTRACTION_FAULT:-}"
     volumes:
       - pypilab-data:/data
     healthcheck:
